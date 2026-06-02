@@ -1,0 +1,21 @@
+{
+  "name": "@leetcode/database",
+  "version": "1.0.0",
+  "main": "src/index.ts",
+  "dependencies": {
+    "@prisma/client": "^5.14.0",
+    "ts-node": "^10.9.2"
+  },
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "prisma": "^5.14.0",
+    "typescript": "^5.0.0"
+  },
+  "scripts": {
+    "generate": "prisma generate",
+    "migrate:dev": "prisma migrate dev"
+  },
+  "prisma": {
+    "seed": "ts-node prisma/seed.ts"
+  }
+}

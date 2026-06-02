@@ -1,0 +1,783 @@
+// ════════════════════════════════════════════════════════════════════════════
+// PRISMA SCHEMA — Online Judge Platform
+// ════════════════════════════════════════════════════════════════════════════
+//
+// DATABASE LAYOUT — 6 logical domains:
+//
+//   1. Identity          → User
+//   2. Language          → LanguageConfig
+//   3. Problem System    → Problem, Tag, TestCase, StarterCode
+//   4. Submission System → Submission, JudgeRun, TestCaseResult,
+//                          SubmissionStateTransition, UserSolvedProblem
+//   5. Contest System    → Contest, ContestProblem, ContestParticipant
+//   6. Operational       → WorkerHeartbeat, RejudgeBatch, AuditLog, VerdictCache
+//
+// KEY DESIGN RULES ENFORCED HERE:
+//   • JudgeRun is append-only — never UPDATE, only INSERT
+//   • Canonical verdict = JudgeRun WHERE isCanonical=true (single source of truth)
+//   • Submission.status is denormalised from canonical JudgeRun (for fast queries)
+//   • SubmissionStatus (lifecycle) and ExecutionVerdict (terminal outcome) are
+//     SEPARATE enums — never mix them
+//   • Rating changes happen per-contest, NEVER per-submission
+//   • UserSolvedProblem guards XP idempotency on rejudge
+//   • Object storage keys on TestCase use testCaseId (NOT version-in-path)
+//
+// PARTIAL INDEXES (Prisma does not support natively):
+//   Run these once after the initial migration — see bottom of file.
+//
+// ════════════════════════════════════════════════════════════════════════════
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")   // PgBouncer URL  (transaction-mode pooling)
+  directUrl = env("DIRECT_URL")     // Direct Postgres (migrations & introspection only)
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// ENUMS
+// ════════════════════════════════════════════════════════════════════════════
+
+enum UserRole {
+  USER
+  MODERATOR
+  ADMIN
+}
+
+enum Difficulty {
+  EASY
+  MEDIUM
+  HARD
+}
+
+enum CheckerType {
+  EXACT       // Whitespace-normalised string match
+  FLOAT_EPS   // abs(expected - actual) < epsilon
+  CUSTOM      // Custom checker script stored in MinIO
+}
+
+// ─── Submission lifecycle states ─────────────────────────────────────────────
+// These describe WHERE a submission is in the pipeline.
+// Only valid on Submission.status and SubmissionStateTransition.
+enum SubmissionStatus {
+  CREATED              // DB row inserted; not yet dispatched
+  QUEUED               // Dispatched to BullMQ
+  ASSIGNED             // Worker dequeued the job
+  COMPILING            // Compilation running in sandbox
+  RUNNING              // Executing against test cases
+  EVALUATING           // Comparing outputs
+  // ── Terminal states (shared with ExecutionVerdict for Submission.status) ──
+  ACCEPTED
+  WRONG_ANSWER
+  TIME_LIMIT_EXCEEDED
+  MEMORY_LIMIT_EXCEEDED
+  RUNTIME_ERROR
+  COMPILATION_ERROR
+  SYSTEM_ERROR
+  CANCELLED
+}
+
+// ─── Terminal execution verdicts ─────────────────────────────────────────────
+// These describe the OUTCOME of a completed execution.
+// Only valid on JudgeRun.verdict and TestCaseResult.verdict.
+// A JudgeRun CANNOT have verdict = QUEUED. A TestCaseResult CANNOT be COMPILING.
+enum ExecutionVerdict {
+  ACCEPTED
+  WRONG_ANSWER
+  TIME_LIMIT_EXCEEDED
+  MEMORY_LIMIT_EXCEEDED
+  RUNTIME_ERROR
+  COMPILATION_ERROR
+  SYSTEM_ERROR
+}
+
+enum ExecutionTrigger {
+  USER_SUBMIT  // Normal submission by user
+  SAMPLE_RUN   // "Run" button — sample cases only, no Submission row created
+  REJUDGE      // Triggered by admin via RejudgeBatch
+}
+
+enum ContestStyle {
+  ICPC      // Score = problems solved; sort by (score DESC, penalty ASC)
+  LEETCODE  // Score = sum of points; sort by (score DESC, firstAcTime ASC)
+}
+
+enum WorkerStatus {
+  ACTIVE    // Processing jobs
+  DRAINING  // Received SIGTERM; finishing in-flight jobs
+  DEAD      // Heartbeat expired; set by reconciliation cron
+}
+
+enum RejudgeStatus {
+  PENDING    // Created, not yet dispatched
+  RUNNING    // Jobs in queue
+  COMPLETED  // All submissions processed
+  FAILED     // Aborted due to error
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// DOMAIN 1 — IDENTITY
+// ════════════════════════════════════════════════════════════════════════════
+
+model User {
+  id              String    @id @default(cuid())
+
+  // ── Credentials ────────────────────────────────────────────────────────────
+  username        String    @unique @db.VarChar(30)
+  email           String    @unique @db.VarChar(255)
+  emailVerifiedAt DateTime?
+
+  // passwordHash is NULLABLE — OAuth users have no password
+  passwordHash    String?
+
+  // OAuth fields — both null for email/password users
+  oauthProvider   String?   @db.VarChar(20)  // 'github' | 'google'
+  oauthId         String?                     // Provider's opaque user ID
+
+  // ── Access control ─────────────────────────────────────────────────────────
+  role            UserRole  @default(USER)
+
+  // ── Gamification (denormalized — expensive to recompute on every page load) ─
+  xp              Int       @default(0)
+  rating          Int       @default(1500)   // Contest Elo; updated per-contest only
+  problemsSolved  Int       @default(0)      // Count of unique AC problems
+
+  // ── Timestamps ─────────────────────────────────────────────────────────────
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+  lastLoginAt     DateTime?
+
+  // ── Relations ──────────────────────────────────────────────────────────────
+  submissions            Submission[]
+  contestParticipations  ContestParticipant[]
+  solvedProblems         UserSolvedProblem[]
+  createdProblems        Problem[]            @relation("ProblemCreatedBy")
+  triggeredRejudges      RejudgeBatch[]       @relation("RejudgeTriggeredBy")
+  auditLogs              AuditLog[]
+
+  @@index([rating(sort: Desc)])  // Global leaderboard
+  @@index([xp(sort: Desc)])
+  @@map("users")
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// DOMAIN 2 — LANGUAGE CONFIGURATION
+// ════════════════════════════════════════════════════════════════════════════
+
+// Each supported language has exactly one LanguageConfig row.
+// Time/memory multipliers are stored here, NOT hardcoded in the worker binary.
+// Add a new language = insert a row. No deployment required.
+
+model LanguageConfig {
+  id               String  @id @default(cuid())
+
+  // Human-readable and machine-readable identifiers
+  identifier       String  @unique @db.VarChar(20)  // 'python3' | 'cpp17' | 'java21' | 'node20'
+  displayName      String  @db.VarChar(50)           // 'Python 3.10' | 'C++17'
+  fileExtension    String  @db.VarChar(10)            // '.py' | '.cpp' | '.java'
+
+  // ── Execution commands (run inside sandbox) ────────────────────────────────
+  // NULL for interpreted languages (Python, JavaScript)
+  compileCmd       String?                            // 'g++ -O2 -o solution solution.cpp'
+  runCmd           String                             // 'python3 solution.py' | './solution'
+
+  // ── Fairness scaling (relative to C++ baseline = 1.0) ─────────────────────
+  // effectiveTimeLimit  = problem.timeLimitMs  * timeMultiplier
+  // effectiveMemLimit   = problem.memoryLimitMb * memoryMultiplier
+  timeMultiplier   Float   @default(1.0)
+  memoryMultiplier Float   @default(1.0)
+
+  // Empirically measured baseline memory consumed by the runtime itself
+  // (JVM startup = ~60MB, CPython = ~12MB, C++ = ~1MB)
+  // Reported memory = peak RSS - runtimeBaselineKb
+  runtimeBaselineKb Int    @default(0)
+
+  // ── Sandbox ────────────────────────────────────────────────────────────────
+  // Pin to an exact image version — NEVER use 'latest'
+  dockerImage      String  @db.VarChar(100)   // 'judge-python:3.10.14'
+
+  isActive         Boolean @default(true)
+
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  submissions      Submission[]
+  starterCodes     StarterCode[]
+
+  @@map("language_configs")
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// DOMAIN 3 — PROBLEM SYSTEM
+// ════════════════════════════════════════════════════════════════════════════
+
+model Problem {
+  id              String     @id @default(cuid())
+  slug            String     @unique @db.VarChar(100)  // URL-safe: 'two-sum'
+  title           String     @db.VarChar(200)
+  difficulty      Difficulty
+
+  // ── Content (stored as Markdown) ───────────────────────────────────────────
+  statement       String     @db.Text
+  constraints     String?    @db.Text
+  inputFormat     String?    @db.Text
+  outputFormat    String?    @db.Text
+  editorial       String?    @db.Text    // Null until explicitly published
+
+  // ── Base resource limits ───────────────────────────────────────────────────
+  // Workers apply LanguageConfig multipliers on top of these
+  timeLimitMs     Int        @default(2000)
+  memoryLimitMb   Int        @default(256)
+
+  // ── Versioning ─────────────────────────────────────────────────────────────
+  // Increment on ANY change: test cases, checker, limits, expected outputs.
+  // Used for: verdict cache invalidation, rejudge eligibility, replay accuracy.
+  version         Int        @default(1)
+
+  // ── Lifecycle ──────────────────────────────────────────────────────────────
+  isPublished     Boolean    @default(false)  // Draft until explicitly published
+  xpReward        Int        @default(10)     // XP granted on first AC
+
+  // ── Audit ──────────────────────────────────────────────────────────────────
+  createdById     String?
+  createdBy       User?      @relation("ProblemCreatedBy", fields: [createdById], references: [id])
+
+  createdAt       DateTime   @default(now())
+  updatedAt       DateTime   @updatedAt
+
+  // ── Relations ──────────────────────────────────────────────────────────────
+  testCases         TestCase[]
+  submissions       Submission[]
+  starterCodes      StarterCode[]
+  tags              ProblemTag[]
+  contestProblems   ContestProblem[]
+  solvedBy          UserSolvedProblem[]
+  rejudgeBatches    RejudgeBatch[]
+
+  @@index([difficulty])
+  @@index([isPublished])
+  @@map("problems")
+}
+
+model Tag {
+  id       String       @id @default(cuid())
+  name     String       @unique @db.VarChar(50)  // 'dynamic-programming' | 'graphs'
+  problems ProblemTag[]
+
+  @@map("tags")
+}
+
+model ProblemTag {
+  problemId String
+  tagId     String
+
+  problem   Problem @relation(fields: [problemId], references: [id], onDelete: Cascade)
+  tag       Tag     @relation(fields: [tagId], references: [id], onDelete: Cascade)
+
+  @@id([problemId, tagId])
+  @@map("problem_tags")
+}
+
+// Test case metadata only — actual files live in MinIO.
+//
+// OBJECT STORAGE KEY PATTERN:
+//   /test-cases/{testCaseId}/input.txt
+//   /test-cases/{testCaseId}/output.txt
+//
+// IMPORTANT: Do NOT include problem version in the path.
+// Version-in-path forces copying all files on every version bump.
+// Instead, ETags on this row serve as the cache-invalidation signal.
+// When you update a test case file:
+//   1. Upload new file to MinIO under a NEW key (don't overwrite)
+//   2. UPDATE this row's objectKey and ETag atomically in a transaction
+//   3. Increment Problem.version in the same transaction
+//   4. Delete old MinIO object AFTER the transaction commits
+
+model TestCase {
+  id              String      @id @default(cuid())
+  problemId       String
+
+  // MinIO object keys (stable, ID-based — not version-based)
+  inputObjectKey  String
+  outputObjectKey String
+
+  // ETags from MinIO — used by Judge Worker LRU cache for invalidation
+  inputEtag       String   @default("")
+  outputEtag      String   @default("")
+
+  // ── Dev shortcut: inline test case data ───────────────────────────────────
+  // For development, store test case data directly in the DB.
+  // In production, leave these null and use inputObjectKey/outputObjectKey with MinIO.
+  inlineInput     String?  @db.Text
+  inlineOutput    String?  @db.Text
+
+  // Display / ordering
+  isSample        Boolean     @default(false)  // Visible to user in UI
+  orderIndex      Int
+  inputSizeBytes  Int?
+
+  // ── Output comparison strategy ─────────────────────────────────────────────
+  checkerType     CheckerType @default(EXACT)
+  // checkerConfig examples:
+  //   FLOAT_EPS: { "epsilon": 0.000001 }
+  //   CUSTOM:    { "scriptObjectKey": "checkers/graph-any-order.py" }
+  checkerConfig   Json?
+
+  createdAt       DateTime    @default(now())
+
+  problem         Problem     @relation(fields: [problemId], references: [id], onDelete: Cascade)
+  testCaseResults TestCaseResult[]
+
+  @@index([problemId, orderIndex])
+  @@map("test_cases")
+}
+
+// Per-problem, per-language code templates.
+// userTemplate  = what appears in Monaco Editor
+// driverTemplate = hidden wrapper the Judge Worker uses; contains {USER_CODE} marker
+model StarterCode {
+  id             String         @id @default(cuid())
+  problemId      String
+  languageId     String
+
+  // Shown in editor — user writes their solution against this
+  userTemplate   String         @db.Text
+
+  // Hidden — wraps user code for execution
+  // Must contain exactly one {USER_CODE} injection marker
+  // Pre-injection validation: reject code containing escape patterns
+  //   Python: if __name__ == '__main__'
+  //   Java:   public static void main(
+  driverTemplate String         @db.Text
+
+  problem        Problem        @relation(fields: [problemId], references: [id], onDelete: Cascade)
+  language       LanguageConfig @relation(fields: [languageId], references: [id])
+
+  @@unique([problemId, languageId])
+  @@map("starter_codes")
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// DOMAIN 4 — SUBMISSION SYSTEM
+// ════════════════════════════════════════════════════════════════════════════
+
+model Submission {
+  id             String           @id @default(cuid())
+
+  userId         String
+  problemId      String
+  languageId     String
+  contestId      String?          // Null for practice; set during active contest
+
+  sourceCode     String           @db.Text
+  codeSizeBytes  Int              // Validated at API layer: max 65536 bytes
+
+  // ── Verdict state ──────────────────────────────────────────────────────────
+  // Denormalized from the canonical JudgeRun for fast queries.
+  // Source of truth: JudgeRun WHERE submissionId = this.id AND isCanonical = true
+  // These MUST be kept in sync inside a single DB transaction.
+  status         SubmissionStatus @default(CREATED)
+
+  // ── Versioning snapshot ────────────────────────────────────────────────────
+  // Records the problem version AT TIME OF SUBMISSION.
+  // Required for: deterministic replay, rejudge correctness, historical audit.
+  problemVersion Int
+
+  createdAt      DateTime         @default(now())
+  updatedAt      DateTime         @updatedAt
+
+  user           User             @relation(fields: [userId], references: [id])
+  problem        Problem          @relation(fields: [problemId], references: [id])
+  language       LanguageConfig   @relation(fields: [languageId], references: [id])
+  contest        Contest?         @relation(fields: [contestId], references: [id])
+
+  judgeRuns        JudgeRun[]
+  stateTransitions SubmissionStateTransition[]
+
+  // ── Indexes ────────────────────────────────────────────────────────────────
+  @@index([userId, problemId])     // "Has this user submitted to this problem?"
+  @@index([problemId])             // Problem-level submission stats
+  @@index([userId])                // User submission history
+  @@index([contestId])             // Contest submission list
+  @@index([createdAt(sort: Desc)]) // Time-based pagination
+  // Partial index (run manually after migration):
+  // CREATE INDEX idx_submissions_active ON submissions(status)
+  //   WHERE status IN ('CREATED','QUEUED','ASSIGNED','COMPILING','RUNNING','EVALUATING');
+  @@map("submissions")
+}
+
+// Append-only execution log. Every retry and rejudge creates a NEW row.
+// Never UPDATE a JudgeRun. Ever.
+//
+// CANONICAL VERDICT GUARANTEE:
+//   At most ONE JudgeRun per Submission has isCanonical=true at any time.
+//   Enforced by the following transaction sequence on every result:
+//     1. UPDATE judge_runs SET isCanonical=false WHERE submissionId=$1 AND isCanonical=true
+//     2. INSERT INTO judge_runs (... isCanonical=true ...)
+//     3. UPDATE submissions SET status=$verdict WHERE id=$1
+//   All three steps in a single DB transaction.
+//
+// executionGeneration RACE CONDITION:
+//   To safely assign the next generation number, use an advisory lock:
+//     SELECT pg_advisory_xact_lock(hashtext(submission_id::text));
+//   Then: SELECT COALESCE(MAX(executionGeneration),0)+1 FROM judge_runs WHERE submissionId=$1
+
+model JudgeRun {
+  id                  String           @id @default(cuid())
+  submissionId        String
+
+  // Monotonically increasing per submission (1, 2, 3...)
+  // Generation 1 = first attempt; generation N = Nth rejudge
+  executionGeneration Int
+
+  workerId            String           @db.VarChar(100)
+
+  // ── Outcome ────────────────────────────────────────────────────────────────
+  verdict             ExecutionVerdict  // NEVER a lifecycle state like QUEUED
+
+  // Peak resource across ALL test cases in this run
+  peakTimeMs          Int?
+  peakMemoryBytes     BigInt?
+
+  // Test case counters
+  passedTcCount       Int              @default(0)
+  totalTcCount        Int
+  firstFailedTcIndex  Int?             // 0-based; null on full AC
+
+  // ── Output capture ─────────────────────────────────────────────────────────
+  // Compiler output — only populated on COMPILATION_ERROR
+  compileOutput       String?          @db.Text
+
+  // First 512 bytes inline (for WA diff display in UI)
+  stdoutTruncated     String?          @db.VarChar(512)
+  stderrTruncated     String?          @db.VarChar(512)
+
+  // Full stdout in MinIO when output exceeds truncation threshold
+  // Key: /run-outputs/{judgeRunId}/stdout.txt
+  stdoutObjectKey     String?
+
+  // ── Canonicity ─────────────────────────────────────────────────────────────
+  isCanonical         Boolean          @default(false)
+
+  // ── Audit ──────────────────────────────────────────────────────────────────
+  triggeredBy         ExecutionTrigger @default(USER_SUBMIT)
+  rejudgeBatchId      String?          // Populated when triggeredBy = REJUDGE
+
+  startedAt           DateTime
+  completedAt         DateTime?
+  createdAt           DateTime         @default(now())
+
+  submission          Submission       @relation(fields: [submissionId], references: [id])
+  rejudgeBatch        RejudgeBatch?    @relation(fields: [rejudgeBatchId], references: [id])
+  testCaseResults     TestCaseResult[]
+  stateTransitions    SubmissionStateTransition[]
+
+  @@unique([submissionId, executionGeneration])
+  @@index([submissionId, createdAt(sort: Desc)])
+  @@index([workerId])
+  @@index([createdAt])
+  // Partial index (run manually after migration):
+  // CREATE UNIQUE INDEX idx_judge_runs_canonical ON judge_runs(submission_id)
+  //   WHERE is_canonical = true;
+  // This enforces the at-most-one-canonical guarantee at the DB level.
+  @@map("judge_runs")
+}
+
+// Per-test-case execution result within a JudgeRun.
+// Enables partial scoring, per-case analytics, and WA diff display.
+model TestCaseResult {
+  id              String           @id @default(cuid())
+  judgeRunId      String
+  testCaseId      String
+
+  // ONLY ExecutionVerdict here — never a lifecycle status like QUEUED
+  verdict         ExecutionVerdict
+
+  timeMs          Int?
+  memoryBytes     BigInt?
+
+  // Captured output (truncated; full output is in MinIO on JudgeRun)
+  stdoutTruncated String?          @db.VarChar(512)
+  stderrTruncated String?          @db.VarChar(512)
+
+  createdAt       DateTime         @default(now())
+
+  judgeRun        JudgeRun         @relation(fields: [judgeRunId], references: [id], onDelete: Cascade)
+  testCase        TestCase         @relation(fields: [testCaseId], references: [id])
+
+  @@index([judgeRunId])
+  @@map("test_case_results")
+}
+
+// Full distributed state machine audit trail.
+// One row per state transition, append-only.
+// Critical for debugging stuck submissions and race condition diagnosis.
+model SubmissionStateTransition {
+  id           String           @id @default(cuid())
+  submissionId String
+
+  // Link to the JudgeRun that CAUSED this transition.
+  // Null for API-level transitions (e.g. CREATED → QUEUED by the API server).
+  judgeRunId   String?
+
+  fromState    SubmissionStatus
+  toState      SubmissionStatus
+
+  workerId     String?          @db.VarChar(100)
+  reason       String?
+
+  createdAt    DateTime         @default(now())
+
+  submission   Submission       @relation(fields: [submissionId], references: [id])
+  judgeRun     JudgeRun?        @relation(fields: [judgeRunId], references: [id])
+
+  @@index([submissionId, createdAt(sort: Desc)])
+  @@map("submission_state_transitions")
+}
+
+// Idempotency guard for XP awards.
+// Without this table, rejudge can grant XP twice for the same problem.
+// Write rule: INSERT this row BEFORE updating User.xp and User.problemsSolved.
+// On rejudge AC→non-AC: delete this row, decrement User.xp / problemsSolved.
+// On rejudge non-AC→AC: insert this row (if absent), increment User.xp.
+model UserSolvedProblem {
+  userId         String
+  problemId      String
+
+  firstAcAt      DateTime @default(now())
+  submissionId   String?  // Which submission was the first AC
+
+  user           User     @relation(fields: [userId], references: [id])
+  problem        Problem  @relation(fields: [problemId], references: [id])
+
+  @@id([userId, problemId])
+  @@index([userId])
+  @@index([problemId])
+  @@map("user_solved_problems")
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// DOMAIN 5 — CONTEST SYSTEM
+// ════════════════════════════════════════════════════════════════════════════
+
+model Contest {
+  id           String        @id @default(cuid())
+  slug         String        @unique @db.VarChar(100)
+  title        String        @db.VarChar(200)
+  description  String?       @db.Text
+
+  style        ContestStyle  @default(ICPC)
+
+  startsAt     DateTime
+  endsAt       DateTime
+
+  // ICPC leaderboard freeze: scoreboard locks N minutes before contest ends.
+  // Null = no freeze.
+  freezeAt     DateTime?
+
+  isRated      Boolean       @default(false)
+  isPublic     Boolean       @default(true)
+
+  createdAt    DateTime      @default(now())
+  updatedAt    DateTime      @updatedAt
+
+  problems      ContestProblem[]
+  participants  ContestParticipant[]
+  submissions   Submission[]
+
+  @@index([startsAt])
+  @@index([endsAt])
+  @@map("contests")
+}
+
+model ContestProblem {
+  contestId   String
+  problemId   String
+
+  label       String  @db.VarChar(5)  // 'A' | 'B' | 'C' — required for display
+  orderIndex  Int
+  scoreValue  Int     @default(100)
+
+  contest     Contest @relation(fields: [contestId], references: [id], onDelete: Cascade)
+  problem     Problem @relation(fields: [problemId], references: [id])
+
+  @@id([contestId, problemId])
+  @@index([contestId, orderIndex])
+  @@map("contest_problems")
+}
+
+// One row per user per contest.
+// Live scoring state is mirrored in a Redis sorted set for O(log n) leaderboard.
+// This table is the durable backup — rebuilt from here if Redis loses data.
+//
+// RATING WRITE RULE:
+//   ratingBefore/After/Delta are written ONCE, 15 minutes after contest ends,
+//   by a background job. They are NEVER modified after that.
+//   Rejudging a contest problem does NOT recalculate these fields.
+model ContestParticipant {
+  id             String   @id @default(cuid())
+  contestId      String
+  userId         String
+
+  // Live scoring (kept in sync with Redis sorted set on every AC)
+  totalScore     Int      @default(0)
+  penaltyMinutes Int      @default(0)
+
+  // Cached rank from last leaderboard sync (approximate; authoritative rank is in Redis)
+  currentRank    Int?
+
+  // Rating delta — written ONCE after contest finalisation, immutable thereafter
+  ratingBefore   Int?
+  ratingAfter    Int?
+  ratingDelta    Int?
+
+  registeredAt   DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  contest        Contest  @relation(fields: [contestId], references: [id], onDelete: Cascade)
+  user           User     @relation(fields: [userId], references: [id])
+
+  @@unique([contestId, userId])  // One registration per user per contest
+  @@index([contestId, totalScore(sort: Desc), penaltyMinutes(sort: Asc)])
+  @@map("contest_participants")
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// DOMAIN 6 — OPERATIONAL INFRASTRUCTURE
+// ════════════════════════════════════════════════════════════════════════════
+
+// Live worker registry.
+// NOTE: Do NOT store activeJobs here — it's an unreliable snapshot.
+//       Derive active job count from BullMQ's queue.getActive() instead.
+// A cron job runs every 60 seconds and marks workers DEAD if
+// lastHeartbeatAt < now() - 90s.
+model WorkerHeartbeat {
+  id              String       @id @default(cuid())
+  workerId        String       @unique @db.VarChar(100)
+  hostname        String       @db.VarChar(255)
+  workerVersion   String?      @db.VarChar(50)  // Binary version for debugging
+  status          WorkerStatus @default(ACTIVE)
+
+  lastHeartbeatAt DateTime
+  createdAt       DateTime     @default(now())
+  updatedAt       DateTime     @updatedAt
+
+  // Partial index (run manually):
+  // CREATE INDEX idx_workers_active ON worker_heartbeats(last_heartbeat_at)
+  //   WHERE status = 'ACTIVE';
+  @@map("worker_heartbeats")
+}
+
+// Admin-triggered rejudge of all submissions for a problem.
+// Jobs are dispatched to the LOW-PRIORITY BullMQ queue.
+// Contest ratings are NEVER modified by rejudge.
+model RejudgeBatch {
+  id               String        @id @default(cuid())
+  problemId        String
+  triggeredById    String
+
+  reason           String?       @db.Text
+  status           RejudgeStatus @default(PENDING)
+
+  totalSubmissions Int?          // Populated when batch transitions to RUNNING
+  processedCount   Int           @default(0)
+  failedCount      Int           @default(0)
+
+  startedAt        DateTime?
+  completedAt      DateTime?
+  createdAt        DateTime      @default(now())
+  updatedAt        DateTime      @updatedAt
+
+  problem          Problem       @relation(fields: [problemId], references: [id])
+  triggeredBy      User          @relation("RejudgeTriggeredBy", fields: [triggeredById], references: [id])
+  judgeRuns        JudgeRun[]
+
+  @@index([problemId])
+  @@index([status])
+  @@map("rejudge_batches")
+}
+
+// Immutable admin action audit trail.
+// Every admin write operation must insert a row here (in the same transaction).
+model AuditLog {
+  id          String   @id @default(cuid())
+  adminId     String
+
+  // What happened
+  action      String   @db.VarChar(100)  // 'CREATE_PROBLEM' | 'UPDATE_TESTCASE' | 'TRIGGER_REJUDGE'
+  entityType  String   @db.VarChar(50)   // 'Problem' | 'TestCase' | 'Contest'
+  entityId    String
+
+  // Before/after snapshot for forensic audit
+  before      Json?
+  after       Json?
+
+  ipAddress   String?  @db.VarChar(45)  // IPv4 or IPv6
+  userAgent   String?  @db.VarChar(500)
+
+  createdAt   DateTime @default(now())
+
+  admin       User     @relation(fields: [adminId], references: [id])
+
+  @@index([adminId])
+  @@index([entityType, entityId])
+  @@index([createdAt(sort: Desc)])
+  @@map("audit_logs")
+}
+
+// Verdict cache metadata.
+// Primary cache lives in Redis (TTL-based). This table enables:
+//   1. Analytics on cache hit rate
+//   2. Bulk invalidation when problem.version changes
+//      (DELETE FROM verdict_cache WHERE problem_id=$1 AND problem_version<$2)
+//
+// Cache key: SHA-256(sourceCode + languageId + problemVersion)
+// Only cache terminal verdicts: AC, WA, TLE, MLE, CE
+// Never cache: RE, SE (may be transient infrastructure errors)
+model VerdictCache {
+  codeHash       String   @id  // SHA-256 hex
+
+  verdict        ExecutionVerdict
+  peakTimeMs     Int?
+  peakMemoryKb   Int?
+
+  // For invalidation queries
+  problemId      String
+  languageId     String
+  problemVersion Int
+
+  hitCount       Int      @default(0)
+  expiresAt      DateTime
+
+  createdAt      DateTime @default(now())
+
+  @@index([problemId, problemVersion])  // Bulk invalidation on version bump
+  @@index([expiresAt])                  // Cleanup cron: DELETE WHERE expiresAt < now()
+  @@map("verdict_cache")
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// PARTIAL INDEXES — Run these after initial migration
+// Prisma does not support partial indexes natively; add to a raw migration file.
+// ════════════════════════════════════════════════════════════════════════════
+//
+// -- 1. Active submissions only (low-cardinality status column)
+// CREATE INDEX idx_submissions_active
+//   ON submissions(status)
+//   WHERE status IN ('CREATED','QUEUED','ASSIGNED','COMPILING','RUNNING','EVALUATING');
+//
+// -- 2. Canonical verdict lookup (vast majority of rows have isCanonical=false)
+// CREATE UNIQUE INDEX idx_judge_runs_one_canonical
+//   ON judge_runs(submission_id)
+//   WHERE is_canonical = true;
+// (UNIQUE enforces the at-most-one guarantee at the DB level — not just application code)
+//
+// -- 3. Active workers only
+// CREATE INDEX idx_workers_active
+//   ON worker_heartbeats(last_heartbeat_at)
+//   WHERE status = 'ACTIVE';
+//
+// ════════════════════════════════════════════════════════════════════════════

@@ -1,0 +1,105 @@
+# Language Abstraction Layer Implementation Plan
+
+This document outlines the proposed architecture and implementation strategy for the Language Abstraction Layer of the LeetCode-style judging system. This layer acts as the bridge between the backend business logic and the secure code execution environments (sandboxes).
+
+## User Review Required
+
+> [!IMPORTANT]  
+> Please review the chosen technology stack for the execution engine (Go) and the initial set of supported languages. 
+
+## Open Questions
+
+> [!WARNING]  
+> 1. Do we want to build the Judge worker in **Go** (recommended for performance and low-level system interaction) or **Node.js/Python**?
+> 2. Should we start with Docker containers for sandboxing first and then migrate to Firecracker/gVisor, or aim for gVisor/Firecracker from day one?
+> 3. Which programming languages should be supported in the MVP (e.g., Python, C++, Java, JavaScript)?
+
+## Proposed Architecture
+
+The Language Abstraction Layer will be a dedicated gRPC or REST microservice (the "Judge Worker") that receives execution requests. It abstracts away the specific compilation and execution details of each language.
+
+### Data Storage & Interaction Model
+To maintain security, scalability, and performance, the Judge Worker is designed as a **stateless microservice**. It does not directly connect to the primary relational database.
+
+1.  **Message Broker (Redis / RabbitMQ):** The main backend places execution jobs (Submission ID, Language, Problem ID) into a queue. The Judge Worker polls this queue. Results are published back to a separate results queue.
+2.  **Test Case Storage (S3 / MinIO / Redis Cache):** Passing massive test cases (e.g., a 50MB array of integers) through a message broker is an anti-pattern. Instead, test cases are stored in Object Storage. The Judge Worker downloads the required test cases directly into the sandbox's `tmpfs` prior to execution.
+3.  **Primary Database (PostgreSQL):** Entirely decoupled from the Judge. Only the main, secure backend application interacts with Postgres to update the user's submission history and problem statistics once it receives the final payload from the results queue.
+
+### Core Components
+
+1.  **Job Queue Listener:** Listens for incoming submission jobs from the main application via a message queue (e.g., Redis Queue or RabbitMQ).
+2.  **Language Strategy Pattern:** A unified interface for handling different programming languages. Each language implementation will define how to compile (if necessary) and run the code.
+3.  **Sandbox Manager:** Interfaces with the underlying isolation technology (Docker + gVisor or Firecracker) to spawn temporary environments, enforce resource limits (cgroups), and prevent malicious syscalls (seccomp).
+
+### Execution Flow
+
+1.  The Judge Worker receives a payload containing: `source_code`, `language_id`, `time_limit`, `memory_limit`, and `test_cases`.
+2.  The layer selects the appropriate Language Handler and calculates the language-specific Time/Memory multipliers.
+3.  The Sandbox Manager prepares an isolated environment with strict limits.
+4.  The Language Handler compiles the code (e.g., `g++` for C++, `javac` for Java) within the sandbox.
+5.  If compilation succeeds, the handler executes the code via an injected "Driver" template to handle fast I/O internally.
+6.  The Sandbox Manager strictly monitors execution metrics (CPU time via cgroups, not wall-clock).
+7.  Results (stdout, stderr, CPU execution time, memory usage, exit code) are parsed and returned.
+
+### Advanced Execution Security & Mitigations
+To ensure accuracy and prevent abuse, the Sandbox Manager implements the following:
+*   **CPU Time Measurement**: Enforced via `cgroups` (`cpu.max`) to measure exact instruction cycles, avoiding noisy neighbor penalties from wall-clock timers.
+*   **Thread Pinning**: Containers are bound to a single logical CPU core (`cpuset`) to prevent bypassing time limits via parallelization.
+*   **Swap Disablement**: Setting `memory.swap.max=0` ensures that crossing memory limits results in an instant Out-Of-Memory (OOM) kill rather than artificially inflated time limits from disk thrashing.
+*   **Output Byte Limits**: Standard Output streams are aggressively capped (e.g., 10MB) to prevent stdout bombs from causing memory crashes on the Judge node.
+*   **In-Memory Tmpfs Quotas**: Execution directories use a heavily restricted `tmpfs` to prevent Disk Space / Inode exhaustion attacks.
+*   **Driver Code Isolation**: Execution happens inside hidden wrapper code that runs the system timers, keeping standard library I/O manipulation hidden and secure from introspection.
+
+## Proposed Changes
+
+### Judge Worker Service
+
+#### [NEW] `d:\Minor project sem 6th\Leetcode-clone\judge-worker\main.go`
+The entry point for the judge microservice.
+
+#### [NEW] `d:\Minor project sem 6th\Leetcode-clone\judge-worker\executor\interface.go`
+Defines the `LanguageExecutor` interface with methods like `Compile()` and `Run()`.
+
+#### [NEW] `d:\Minor project sem 6th\Leetcode-clone\judge-worker\executor\python.go`
+Implementation for Python execution.
+
+#### [NEW] `d:\Minor project sem 6th\Leetcode-clone\judge-worker\executor\cpp.go`
+Implementation for C++ compilation and execution.
+
+#### [NEW] `d:\Minor project sem 6th\Leetcode-clone\judge-worker\sandbox\manager.go`
+Handles interacting with the container/VM runtime, setting resource limits, and mounting temporary volumes for source code.
+
+### Observability & Telemetry Layer
+Given the distributed nature of the execution cluster, a robust observability layer is mandatory to diagnose systemic issues and track performance bottlenecks:
+1.  **Distributed Tracing (OpenTelemetry/Jaeger):** Every submission receives a unique trace ID. This allows us to track the exact lifecycle of a submission: `API Request -> Queue -> Judge Worker Pickup -> Sandbox Initialization -> Code Execution -> Teardown`.
+2.  **Metrics Gathering (Prometheus/Grafana):** The Judge Worker will export real-time metrics, specifically tracking:
+    *   **Queue Latency:** Time spent waiting in the queue before being picked up.
+    *   **Judge Latency:** Total time the judge worker spends processing the submission from pickup to returning results.
+    *   **Container Failures:** Rate of sandbox crashes, API timeouts, and failed initializations.
+    *   **Memory Spikes:** Tracking `OOM_Killer` events and peak memory utilization percentiles.
+    *   **Compile Time:** Duration of the build phase for compiled languages (e.g., C++, Java).
+    *   **Execution Time:** Exact CPU time spent executing the user's code.
+3.  **Centralized Logging (ELK/Loki):** Captures standard logs, fatal sandbox crashes, and kernel-level `OOM_Killer` events for deep post-mortem analysis.
+
+### CI/CD Pipeline Strategy (Early Integration)
+Implementing CI/CD early is critical to ensure that updates to the Judge Worker or Language Environments do not introduce regressions or security vulnerabilities.
+
+1.  **Automated Testing (Continuous Integration):**
+    *   Run unit tests on the `LanguageExecutor` and `SandboxManager` interfaces.
+    *   **Security Integration Tests:** Spin up a temporary sandbox environment in the pipeline and run a suite of "malicious" submissions (fork bombs, memory leaks) to verify they are successfully caught and terminated.
+2.  **Environment Build Pipeline:**
+    *   Automated builds of the immutable base Docker images for each language (e.g., `judge-python:3.10`, `judge-cpp:11`).
+    *   Push these validated images to an internal container registry.
+3.  **Continuous Deployment:**
+    *   Build the Judge Worker binary (if Go) or package the application.
+    *   Automate deployment to a staging cluster for final manual verification before rolling out to the production judge pool.
+
+## Verification Plan
+
+### Automated Tests
+- Unit tests for each `LanguageExecutor` using mock sandbox responses.
+- Integration tests that pass valid and intentionally malicious/infinite-looping code to the Sandbox Manager to ensure limits and security policies are enforced.
+
+### Manual Verification
+- Deploying the Judge Worker locally and sending manual curl requests with different language payloads.
+- Verifying that execution metrics (Time/Memory) are accurately reported.

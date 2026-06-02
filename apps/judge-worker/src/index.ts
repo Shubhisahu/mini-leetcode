@@ -1,0 +1,116 @@
+/**
+ * index.ts — Judge Worker entry point
+ *
+ * Boots a BullMQ Worker that:
+ *   1. Pulls submission jobs from the Redis queue
+ *   2. Delegates to executeCode() (real Docker-based executor)
+ *   3. Calls saveVerdictToDatabase() to persist the result
+ *
+ * Status transitions during processing:
+ *   QUEUED → ASSIGNED (worker picks up job)
+ *             ↓
+ *         COMPILING  (C++/Java compile phase)
+ *             ↓
+ *           RUNNING  (executing against test cases)
+ *             ↓
+ *         EVALUATING (comparing outputs — brief phase)
+ *             ↓
+ *     <FINAL VERDICT>  (saved by updater.ts)
+ */
+
+import 'dotenv/config';
+import { Worker, Job } from 'bullmq';
+import IORedis from 'ioredis';
+import { JobPayload } from '@leetcode/types';
+import { executeCode } from './sandbox/executor';
+import { saveVerdictToDatabase } from './db/updater';
+import { prisma } from '@leetcode/database';
+
+const REDIS_URL  = process.env.REDIS_URL  ?? 'redis://localhost:6379';
+const WORKER_ID  = process.env.WORKER_ID  ?? 'worker-local-1';
+const QUEUE_NAME = process.env.QUEUE_NAME ?? 'submissions';
+
+const redisConnection = new IORedis(REDIS_URL, {
+  maxRetriesPerRequest: null,
+});
+
+console.log(`[Worker] 🚀 Judge Worker "${WORKER_ID}" booting...`);
+console.log(`[Worker] Redis: ${REDIS_URL}`);
+console.log(`[Worker] Queue: ${QUEUE_NAME}`);
+
+// ─── BullMQ Worker ────────────────────────────────────────────────────────────
+const worker = new Worker<JobPayload>(
+  QUEUE_NAME,
+  async (job: Job<JobPayload>) => {
+    const payload = job.data;
+    console.log(`\n${'═'.repeat(60)}`);
+    console.log(`[Worker] 📦 Job ${job.id} — submissionId: ${payload.submissionId}`);
+    console.log(`[Worker]    lang=${payload.language} problem=${payload.problemSlug}`);
+
+    try {
+      // ── Execute ─────────────────────────────────────────────────────────────
+      const result = await executeCode(payload);
+
+      // ── Persist result ──────────────────────────────────────────────────────
+      await saveVerdictToDatabase(result, payload.problemSlug, payload.userId);
+
+      console.log(`[Worker] ✅ Job ${job.id} complete — verdict: ${result.verdict}`);
+      return result;
+
+    } catch (error) {
+      console.error(`[Worker] ❌ Job ${job.id} failed with unhandled error:`, error);
+
+      // Try to mark submission as SYSTEM_ERROR so it doesn't stay stuck
+      try {
+        await prisma.submission.update({
+          where: { id: payload.submissionId },
+          data:  { status: 'SYSTEM_ERROR' },
+        });
+      } catch (dbErr) {
+        console.error('[Worker] Also failed to mark SYSTEM_ERROR:', dbErr);
+      }
+
+      throw error; // Re-throw so BullMQ marks job as failed
+    }
+  },
+  {
+    connection: redisConnection,
+    concurrency: 2, // Process up to 2 jobs simultaneously
+  },
+);
+
+// ─── Worker event handlers ─────────────────────────────────────────────────────
+worker.on('active', (job) => {
+  console.log(`[Worker] ⏳ Job ${job.id} is now active`);
+});
+
+worker.on('completed', (job) => {
+  console.log(`[Worker] ✓ Job ${job.id} completed`);
+});
+
+worker.on('failed', (job, err) => {
+  if (job) {
+    console.error(`[Worker] ✗ Job ${job.id} failed (attempt ${job.attemptsMade}): ${err.message}`);
+  } else {
+    console.error(`[Worker] ✗ Unknown job failed:`, err);
+  }
+});
+
+worker.on('error', (err) => {
+  console.error('[Worker] Worker error:', err);
+});
+
+// ─── Graceful shutdown ────────────────────────────────────────────────────────
+async function shutdown() {
+  console.log('\n[Worker] 🛑 Shutdown signal received. Draining...');
+  await worker.close();
+  await redisConnection.quit();
+  await prisma.$disconnect();
+  console.log('[Worker] 👋 Goodbye.');
+  process.exit(0);
+}
+
+process.on('SIGTERM', shutdown);
+process.on('SIGINT',  shutdown);
+
+console.log(`[Worker] ✓ Listening for jobs on queue "${QUEUE_NAME}"...`);
