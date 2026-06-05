@@ -13,7 +13,12 @@
   },
   "scripts": {
     "generate": "prisma generate",
-    "migrate:dev": "prisma migrate dev"
+    "migrate:dev": "prisma migrate dev",
+    "migrate:deploy": "prisma migrate deploy",
+    "migrate:reset": "prisma migrate reset --force",
+    "studio": "prisma studio",
+    "seed": "ts-node prisma/seed.ts",
+    "start": "npm run migrate:deploy && npm run generate"
   },
   "prisma": {
     "seed": "ts-node prisma/seed.ts"
